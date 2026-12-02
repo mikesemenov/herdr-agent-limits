@@ -1,0 +1,8 @@
+# Herdr app home writes keys and state next to the mod's data folder; keep any of that out.
+*.key
+data/
+.DS_Store
+
+# Written by `herdr-app check <mod dir>` for the editor; regenerated on demand.
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
