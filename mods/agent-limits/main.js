@@ -6,7 +6,11 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, exec, appHome, theme, layout, readTextFile, writeTextFile } from "herdr";
 
-const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", kimi: "icons/kimi.svg", grok: "icons/grok.svg" };
+const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", kimi: "icons/kimi.svg", grok: "icons/grok.svg", zai: "mods/agent-limits/zai.svg" };
+// Marks that are one colour (currentColor, shipped beside this file): svg() tints them with the
+// text colour, image() would keep the file's own.
+const GLYPH = new Set(["zai"]);
+const icon = (agent) => (GLYPH.has(agent) ? svg(ICON[agent]) : image(ICON[agent])).w(14).h(14).flex_none();
 const KIND = { "claude-code": "claude", claude: "claude", codex: "codex", kimi: "kimi", "kimi-code": "kimi", grok: "grok" };
 const WARN = 70;
 const CRIT = 90;
@@ -113,7 +117,7 @@ export default class AgentLimits extends View {
     cx.notify();
   }
 
-  // live: ask Claude's and Codex's servers first (the refresh button); otherwise read local data.
+  // live: ask the agents' servers first (the refresh button); otherwise read local data.
   refresh(cx, live = false, force = false) {
     if (this.paused && !force) return;
     if (live && this.fetching) return;
@@ -165,7 +169,7 @@ export default class AgentLimits extends View {
       const m = /^(\w+):\s*(.+)$/.exec(line.trim());
       if (m) errByAgent[m[1].toLowerCase()] = m[2];
     }
-    const pic = (r) => image(ICON[r.agent]).w(14).h(14).flex_none().when(!r.on, (el) => el.opacity(0.5));
+    const pic = (r) => icon(r.agent).when(!r.on, (el) => el.opacity(0.5));
     const visible = rows.filter((r) => !this.hidden.has(r.agent));
 
     if (narrow()) {
@@ -243,20 +247,20 @@ export default class AgentLimits extends View {
             .text_color(t.dim)
             .hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => this.refresh(cx, true, true))
-            .tooltip("Fetch usage from Claude, Codex, Kimi and Grok")
+            .tooltip("Fetch usage from Claude, Codex, Kimi, Grok and Z.ai")
             .child(svg("mods/agent-limits/refresh.svg").size(14)))))
       .when(rows.length === 0, (el) => el.child(div().px(16).text_size(12).text_color(t.dim).child("No limit data yet.")))
       .when(this.menuOpen, (el) => el.child(
         v_flex().px(8).flex_none().child(
           v_flex().id("lim-menu").rounded(8).border(1).border_color(t.border).bg(t.raised).py(2)
-            .children([...Object.entries(ICON).map(([agent, icon]) => {
+            .children([...Object.keys(ICON).map((agent) => {
               const known = rows.find((r) => r.agent === agent);
               const name = known?.name ?? agent[0].toUpperCase() + agent.slice(1);
               const shown = !this.hidden.has(agent);
               return h_flex().id(`lim-menu-${agent}`).px(10).h(25).gap(8).items_center().cursor_pointer()
                 .hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => this.toggleAgent(agent, cx))
-                .child(image(icon).w(14).h(14).flex_none().when(!known, (i) => i.opacity(0.4)))
+                .child(icon(agent).when(!known, (i) => i.opacity(0.4)))
                 .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(shown ? t.foreground : t.dim).child(name))
                 .child(div().id(`lim-check-${agent}`).w(12).h(12).flex_none().rounded(3)
                   .bg(shown ? t.accent : t.input));

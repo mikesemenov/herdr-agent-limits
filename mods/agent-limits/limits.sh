@@ -6,9 +6,10 @@
 # Local sources: Claude's rate_limits cached by statusline.sh beside this file (optional, set as
 # Claude Code's statusLine), and the newest token_count rate_limits in ~/.codex/sessions.
 # --live first asks the servers (Claude's OAuth usage API, Codex's app-server, Kimi's /usages,
-# Grok's billing) and caches the answers; failures go to stderr and the local data is printed
-# anyway. Accounts without a subscription sign-in (API keys) are skipped quietly.
-# Any argument that is not --live names an agent to include (claude, codex, kimi, grok);
+# Grok's billing, Z.ai's quota/limit) and caches the answers; failures go to stderr and the local
+# data is printed anyway. Accounts without a subscription sign-in (API keys) are skipped quietly;
+# Z.ai is the exception: its plan is used through an API key, so that key is what it reads.
+# Any argument that is not --live names an agent to include (claude, codex, kimi, grok, zai);
 # with no such arguments every agent is included. Hidden agents are neither fetched nor shown.
 
 PATH="$PATH:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
@@ -20,6 +21,8 @@ CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 CODEX_CACHE="$CACHE_DIR/codex.json"
 KIMI_CACHE="$CACHE_DIR/kimi.json"
 GROK_CACHE="$CACHE_DIR/grok.json"
+ZAI_CACHE="$CACHE_DIR/zai.json"
+ZAI_KEY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app/data/agent-limits-zai.key"
 
 # Which agents to fetch and print: every argument that is not --live; empty means all.
 LIVE=0
@@ -239,6 +242,61 @@ print(json.dumps({"updated_at": int(now), "primary": win}))
   rm -f "$tmp_grok"
 }
 
+# Z.ai GLM Coding Plan: the endpoint behind the Usage page of z.ai (not in the public API
+# reference, but the one every usage tool reads). It answers {"data": {"level", "limits":
+# [{type, unit, number, usage, currentValue, remaining, percentage, nextResetTime}]}}.
+# CREDIT_LIMIT (credit plans) and TOKENS_LIMIT (older plans) rows are the plan's windows;
+# unit counts hours (3/5 is the 5-hour window) or weeks (6/1 the weekly one). TIME_LIMIT is
+# the monthly MCP budget, not the plan, and is skipped. percentage is the share used,
+# nextResetTime an epoch in milliseconds.
+# The key is the plan's API key: ZAI_API_KEY (else Z_AI_API_KEY / GLM_API_KEY), else the first
+# line of $ZAI_KEY_FILE, else the key OpenCode stored when the plan was connected there
+# (the credential table of its database, read-only).
+zai_key() {
+  for v in ZAI_API_KEY Z_AI_API_KEY GLM_API_KEY; do
+    eval "k=\${$v:-}"
+    [ -n "$k" ] && { printf '%s' "$k"; return 0; }
+  done
+  [ -s "$ZAI_KEY_FILE" ] && { head -n 1 "$ZAI_KEY_FILE"; return 0; }
+  command -v sqlite3 >/dev/null 2>&1 || return 0
+  sqlite3 "$HOME/.local/share/opencode/opencode.db" \
+    "select json_extract(value, '$.key') from credential
+     where integration_id = 'zai-coding-plan' order by time_updated desc limit 1;" 2>/dev/null
+}
+
+fetch_zai() {
+  key=$(zai_key)
+  if [ -z "$key" ]; then rm -f "$CACHE_DIR/zai.err"; return 0; fi
+  # The key goes through stdin so it never shows in the process list.
+  resp=$(printf 'Authorization: Bearer %s\n' "$key" |
+    curl -sS -m 10 -H @- -H "Accept: application/json" -w '\n%{http_code}' \
+      "${Z_AI_API_HOST:-https://api.z.ai}/api/monitor/usage/quota/limit" 2>&1)
+  code=$(printf '%s' "$resp" | tail -n 1)
+  body=$(printf '%s' "$resp" | sed '$d')
+  case "$code" in
+    200) ;;
+    401 | 403) echo "Zai: key rejected by z.ai; check the plan's API key" >&2; return ;;
+    000) echo "Zai: could not reach the server" >&2; return ;;
+    *) echo "Zai: server answered HTTP $code" >&2; return ;;
+  esac
+  # A bad key still gets HTTP 200, with the refusal in the body: {"code": 401, "success": false}.
+  fail=$(printf '%s' "$body" | jq -r 'select(.success == false)
+    | "Zai: \(.msg // "key rejected") (code \(.code // "?")); check the Z.ai API key"' 2>/dev/null)
+  if [ -n "$fail" ]; then echo "$fail" >&2; return; fi
+  # A plan always has its windows; an answer without them is not "no limit" but a surprise,
+  # so the last good answer stays and the error goes on the row.
+  printf '%s' "$body" | jq -c --argjson now "$(date +%s)" "$LABEL"'
+    def win($m): {label: ($m | win_label), minutes: $m, pct: .percentage,
+                  resets_at: (if .nextResetTime then .nextResetTime / 1000 | floor else null end)};
+    [.data.limits // [] | .[]
+      | select(.type == "CREDIT_LIMIT" or .type == "TOKENS_LIMIT")
+      | . + {minutes: (if .unit == 3 then .number * 60 elif .unit == 6 then .number * 10080 else 0 end)}
+      | select(.minutes > 0) | win(.minutes)] as $w
+    | if $w == [] then error("no plan windows in the answer") else
+      {agent: "zai", name: "Z.ai", updated_at: $now, unlimited: false, windows: $w} end' 2>/dev/null |
+    save "$ZAI_CACHE" || echo "Zai: unexpected answer from the server" >&2
+}
+
 
 # The statusline's numbers and the server's answer: whichever is newer. spend_limit comes
 # from the statusline behind a Claude gateway (daily, weekly or monthly budgets).
@@ -304,12 +362,23 @@ grok_limits() {
       {agent: "grok", name: "Grok", updated_at, windows: ([.primary, .secondary | select(. != null) | win])}' 2>/dev/null
 }
 
+# The newest Z.ai quota answer cached by fetch_zai.
+zai_limits() {
+  wanted zai || return 0
+  [ -f "$ZAI_CACHE" ] || return 0
+  cat "$ZAI_CACHE" |
+    jq -c "$LABEL"'
+      def win: {label: (.minutes | win_label), minutes, pct, resets_at};
+      {agent: "zai", name: "Z.ai", updated_at, unlimited, windows: [.windows[] | win]}' 2>/dev/null
+}
+
 if [ "$LIVE" = 1 ]; then
   mkdir -p "$CACHE_DIR"
   wanted claude && run_fetch claude fetch_claude &
   wanted codex && run_fetch codex fetch_codex &
   wanted kimi && run_fetch kimi fetch_kimi &
   wanted grok && run_fetch grok fetch_grok &
+  wanted zai && run_fetch zai fetch_zai &
   wait
 fi
 
@@ -317,7 +386,7 @@ fi
 # fetch at all, and a fetch that is skipped (no sign-in) emits nothing. Report the
 # cached state on every run, so the "Err" mark on the row stays until it is fixed
 # (run_fetch rewrites/removes the file whenever a live fetch actually ran).
-for agent in claude codex kimi grok; do
+for agent in claude codex kimi grok zai; do
   wanted "$agent" || continue
   msg=$(print_err "$CACHE_DIR/$agent.err")
   [ -n "$msg" ] && printf '%s\n' "$msg" >&2
@@ -325,11 +394,11 @@ done
 
 # Rows with no windows are kept: an agent whose sign-in broke keeps its row so the
 # error can sit on it, instead of only a shared indicator that names no one.
-rows=$({ claude_limits; codex_limits; kimi_limits; grok_limits; } | jq -sc '.')
+rows=$({ claude_limits; codex_limits; kimi_limits; grok_limits; zai_limits; } | jq -sc '.')
 
 # A wanted agent with a recorded error but no data still gets a row: its error is
 # shown on the row (main.js paints "Err" at its end), not as a nameless badge.
-for pair in claude:Claude codex:Codex kimi:Kimi grok:Grok; do
+for pair in claude:Claude codex:Codex kimi:Kimi grok:Grok zai:Z.ai; do
   agent=${pair%%:*}; name=${pair#*:}
   wanted "$agent" || continue
   echo "$rows" | jq -e --arg a "$agent" 'map(.agent) | index($a) != null' >/dev/null && continue
