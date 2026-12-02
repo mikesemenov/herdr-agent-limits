@@ -6,12 +6,12 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, exec, appHome, theme, layout, readTextFile, writeTextFile } from "herdr";
 
-const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", kimi: "icons/kimi.svg", grok: "icons/grok.svg", zai: "mods/agent-limits/zai.svg" };
-// Marks that are one colour (currentColor, shipped beside this file): svg() tints them with the
-// text colour, image() would keep the file's own.
-const GLYPH = new Set(["zai"]);
+const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", kimi: "icons/kimi.svg", grok: "icons/grok.svg", zai: "mods/agent-limits/zai.svg", opencodego: "icons/opencode.svg" };
+// Marks that are one colour (currentColor): svg() tints them with the text colour, image() would
+// keep the file's own. zai.svg ships beside this file; opencode.svg is one of Herdr's.
+const GLYPH = new Set(["zai", "opencodego"]);
 const icon = (agent) => (GLYPH.has(agent) ? svg(ICON[agent]) : image(ICON[agent])).w(14).h(14).flex_none();
-const KIND = { "claude-code": "claude", claude: "claude", codex: "codex", kimi: "kimi", "kimi-code": "kimi", grok: "grok" };
+const KIND = { "claude-code": "claude", claude: "claude", codex: "codex", kimi: "kimi", "kimi-code": "kimi", grok: "grok", opencode: "opencodego" };
 const WARN = 70;
 const CRIT = 90;
 // Stepped gradient: one colour per 10% band, green -> yellow -> red.
@@ -27,6 +27,8 @@ const band = (pct) => {
 };
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const CELL = 78;
+// OpenCode Go has three windows (5h, 7d, 30d): its row uses narrower cells so they fit beside the name.
+const TIGHT_CELL = 60;
 
 const isShort = (w) => (w.minutes ?? (w.label.endsWith("h") ? 300 : 10080)) < 1440;
 
@@ -185,14 +187,16 @@ export default class AgentLimits extends View {
 
     // Every row has the same two slots, a short window (under a day, usually 5h) and a long one
     // (7d, 30d), so plans without one still line up; a missing window leaves its slot empty.
-    const cell = (w, on) => {
-      if (!w) return div().w(CELL).flex_none();
+    // A row with three windows squeezes each slot (shorter label and bar) to stay on one line.
+    const cell = (w, on, tight = false) => {
+      const s = tight ? { cell: TIGHT_CELL, label: 20, bar: 8, gap: 2 } : { cell: CELL, label: 22, bar: 20, gap: 4 };
+      if (!w) return div().w(s.cell).flex_none();
       const c = color(w.pct);
       const fill = Math.max(0, Math.min(100, w.pct));
-      return h_flex().w(CELL).flex_none().gap(4).items_center()
-        .child(div().w(22).whitespace_nowrap().text_size(11).text_color(t.dim).child(w.label))
-        .child(div().w(20).h(4).rounded(2).bg(t.border)
-          .child(div().h_full().w(Math.max(fill > 0 ? 2 : 0, (20 * fill) / 100)).rounded(2).bg(c ?? (on ? t.muted : t.dim))))
+      return h_flex().w(s.cell).flex_none().gap(s.gap).items_center()
+        .child(div().w(s.label).whitespace_nowrap().text_size(11).text_color(t.dim).child(w.label))
+        .child(div().w(s.bar).h(4).rounded(2).bg(t.border)
+          .child(div().h_full().w(Math.max(fill > 0 ? 2 : 0, (s.bar * fill) / 100)).rounded(2).bg(c ?? (on ? t.muted : t.dim))))
         .child(div().w(28).whitespace_nowrap().text_right().text_size(11.5)
           .text_color(c ?? (on ? t.muted : t.dim))
           .when(c != null, (el) => el.font_semibold())
@@ -200,18 +204,20 @@ export default class AgentLimits extends View {
     };
 
     const row = (r) => {
+      const tight = r.windows.length > 2;
       const resets = r.windows.filter((w) => w.resets_at != null).map((w) => `${w.label} resets ${resetText(w)}`);
-      const tip = [r.name, ...resets, r.updated_at ? `updated ${ago(now - r.updated_at)}` : null].filter(Boolean).join(" · ");
+      // full: the name a short row label stands for (Go for OpenCode Go).
+      const tip = [r.full ?? r.name, ...resets, r.updated_at ? `updated ${ago(now - r.updated_at)}` : null].filter(Boolean).join(" · ");
       return h_flex().id(`lim-${r.agent}`).px(8).h(28).flex_none().rounded(8).items_center().gap(6)
         .hover((s) => s.bg(t.hover))
         .tooltip(tip)
         .child(pic(r))
         .child(div().flex_1().min_w(0).truncate().text_color(r.on ? t.foreground : t.muted).child(r.name))
         .when(r.unlimited, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("No limit")))
-        .when(!r.unlimited, (el) => el.child(h_flex().flex_none().gap(8)
+        .when(!r.unlimited, (el) => el.child(h_flex().flex_none().gap(tight ? 4 : 8)
           .children([
-            cell(r.windows.find(isShort), r.on),
-            ...r.windows.filter((w) => !isShort(w)).map((w) => cell(w, r.on)),
+            cell(r.windows.find(isShort), r.on, tight),
+            ...r.windows.filter((w) => !isShort(w)).map((w) => cell(w, r.on, tight)),
           ])))
         .when(Boolean(errByAgent[r.agent]), (el) => el.child(
           div().id(`lim-err-${r.agent}`).flex_none().text_size(11).font_semibold().text_color(t.blocked)
@@ -247,7 +253,7 @@ export default class AgentLimits extends View {
             .text_color(t.dim)
             .hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => this.refresh(cx, true, true))
-            .tooltip("Fetch usage from Claude, Codex, Kimi, Grok and Z.ai")
+            .tooltip("Fetch usage from Claude, Codex, Kimi, Grok, Z.ai and OpenCode Go")
             .child(svg("mods/agent-limits/refresh.svg").size(14)))))
       .when(rows.length === 0, (el) => el.child(div().px(16).text_size(12).text_color(t.dim).child("No limit data yet.")))
       .when(this.menuOpen, (el) => el.child(
@@ -255,7 +261,7 @@ export default class AgentLimits extends View {
           v_flex().id("lim-menu").rounded(8).border(1).border_color(t.border).bg(t.raised).py(2)
             .children([...Object.keys(ICON).map((agent) => {
               const known = rows.find((r) => r.agent === agent);
-              const name = known?.name ?? agent[0].toUpperCase() + agent.slice(1);
+              const name = known?.full ?? known?.name ?? agent[0].toUpperCase() + agent.slice(1);
               const shown = !this.hidden.has(agent);
               return h_flex().id(`lim-menu-${agent}`).px(10).h(25).gap(8).items_center().cursor_pointer()
                 .hover((s) => s.bg(t.hover))

@@ -6,11 +6,13 @@
 # Local sources: Claude's rate_limits cached by statusline.sh beside this file (optional, set as
 # Claude Code's statusLine), and the newest token_count rate_limits in ~/.codex/sessions.
 # --live first asks the servers (Claude's OAuth usage API, Codex's app-server, Kimi's /usages,
-# Grok's billing, Z.ai's quota/limit) and caches the answers; failures go to stderr and the local
-# data is printed anyway. Accounts without a subscription sign-in (API keys) are skipped quietly;
-# Z.ai is the exception: its plan is used through an API key, so that key is what it reads.
-# Any argument that is not --live names an agent to include (claude, codex, kimi, grok, zai);
-# with no such arguments every agent is included. Hidden agents are neither fetched nor shown.
+# Grok's billing, Z.ai's quota/limit, the local OpenCode service for Go) and caches the answers;
+# failures go to stderr and the local data is printed anyway. Accounts without a subscription
+# sign-in (API keys) are skipped quietly; Z.ai is the exception: its plan is used through an API
+# key, so that key is what it reads.
+# Any argument that is not --live names an agent to include (claude, codex, kimi, grok, zai,
+# opencodego); with no such arguments every agent is included. Hidden agents are neither fetched
+# nor shown.
 
 PATH="$PATH:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-limits"
@@ -23,6 +25,7 @@ KIMI_CACHE="$CACHE_DIR/kimi.json"
 GROK_CACHE="$CACHE_DIR/grok.json"
 ZAI_CACHE="$CACHE_DIR/zai.json"
 ZAI_KEY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app/data/agent-limits-zai.key"
+OCGO_CACHE="$CACHE_DIR/opencode-go.json"
 
 # Which agents to fetch and print: every argument that is not --live; empty means all.
 LIVE=0
@@ -297,6 +300,42 @@ fetch_zai() {
     save "$ZAI_CACHE" || echo "Zai: unexpected answer from the server" >&2
 }
 
+# OpenCode Go: the local OpenCode service answers /api/experimental/usage/limits with the signed-in
+# account's meters, and `opencode api` finds that service and signs the request. go.rolling is the
+# 5-hour window, go.weekly and go.monthly the longer ones (percent is the share used, resetsAt an
+# epoch in milliseconds, limited says requests are being refused). No account, or no Go subscription,
+# means no row. The CLI reports failures on stdout with exit 0 ("HTTP 404 Not Found", "Error: Could
+# not reach server …"), so the answer is judged by its shape. It only talks to a running service
+# and never starts one; the usual install puts the binary in ~/.opencode/bin, off the PATH of a GUI app.
+fetch_opencode_go() {
+  bin=$(command -v opencode 2>/dev/null)
+  if [ -z "$bin" ]; then
+    for d in "$HOME/.opencode/bin" "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+      [ -x "$d/opencode" ] && { bin="$d/opencode"; break; }
+    done
+  fi
+  if [ -z "$bin" ]; then rm -f "$CACHE_DIR/opencode-go.err"; return 0; fi
+  resp=$("$bin" api get /api/experimental/usage/limits 2>&1)
+  case "$resp" in
+    '{'*) ;;
+    *"Could not reach server"*) echo "Opencodego: could not reach the OpenCode service (is OpenCode running?)" >&2; return ;;
+    *) echo "Opencodego: $(printf '%s' "$resp" | head -n 1)" >&2; return ;;
+  esac
+  has=$(printf '%s' "$resp" | jq -r 'if .data == null or .data.go == null then "none" else "go" end' 2>/dev/null)
+  case "$has" in
+    none) rm -f "$OCGO_CACHE" "$CACHE_DIR/opencode-go.err"; return 0 ;;
+    go) ;;
+    *) echo "Opencodego: unexpected answer from the OpenCode service" >&2; return ;;
+  esac
+  printf '%s' "$resp" | jq -c --argjson now "$(date +%s)" "$LABEL"'
+    def win($m): {label: ($m | win_label), minutes: $m,
+                  pct: (if .limited and .percent < 100 then 100 else .percent end),
+                  resets_at: (if .resetsAt then .resetsAt / 1000 | floor else null end)};
+    {agent: "opencodego", name: "Go", full: "OpenCode Go", updated_at: $now, unlimited: false,
+     windows: [(.data.go.rolling | win(300)), (.data.go.weekly | win(10080)), (.data.go.monthly | win(43200))]}' |
+    save "$OCGO_CACHE" || echo "Opencodego: unexpected answer from the OpenCode service" >&2
+}
+
 
 # The statusline's numbers and the server's answer: whichever is newer. spend_limit comes
 # from the statusline behind a Claude gateway (daily, weekly or monthly budgets).
@@ -372,6 +411,16 @@ zai_limits() {
       {agent: "zai", name: "Z.ai", updated_at, unlimited, windows: [.windows[] | win]}' 2>/dev/null
 }
 
+# The newest OpenCode Go answer cached by fetch_opencode_go.
+opencodego_limits() {
+  wanted opencodego || return 0
+  [ -f "$OCGO_CACHE" ] || return 0
+  cat "$OCGO_CACHE" |
+    jq -c "$LABEL"'
+      def win: {label: (.minutes | win_label), minutes, pct, resets_at};
+      {agent: "opencodego", name, full, updated_at, unlimited, windows: [.windows[] | win]}' 2>/dev/null
+}
+
 if [ "$LIVE" = 1 ]; then
   mkdir -p "$CACHE_DIR"
   wanted claude && run_fetch claude fetch_claude &
@@ -379,6 +428,7 @@ if [ "$LIVE" = 1 ]; then
   wanted kimi && run_fetch kimi fetch_kimi &
   wanted grok && run_fetch grok fetch_grok &
   wanted zai && run_fetch zai fetch_zai &
+  wanted opencodego && run_fetch opencodego fetch_opencode_go &
   wait
 fi
 
@@ -386,7 +436,7 @@ fi
 # fetch at all, and a fetch that is skipped (no sign-in) emits nothing. Report the
 # cached state on every run, so the "Err" mark on the row stays until it is fixed
 # (run_fetch rewrites/removes the file whenever a live fetch actually ran).
-for agent in claude codex kimi grok zai; do
+for agent in claude codex kimi grok zai opencodego; do
   wanted "$agent" || continue
   msg=$(print_err "$CACHE_DIR/$agent.err")
   [ -n "$msg" ] && printf '%s\n' "$msg" >&2
@@ -394,11 +444,11 @@ done
 
 # Rows with no windows are kept: an agent whose sign-in broke keeps its row so the
 # error can sit on it, instead of only a shared indicator that names no one.
-rows=$({ claude_limits; codex_limits; kimi_limits; grok_limits; zai_limits; } | jq -sc '.')
+rows=$({ claude_limits; codex_limits; kimi_limits; grok_limits; zai_limits; opencodego_limits; } | jq -sc '.')
 
 # A wanted agent with a recorded error but no data still gets a row: its error is
 # shown on the row (main.js paints "Err" at its end), not as a nameless badge.
-for pair in claude:Claude codex:Codex kimi:Kimi grok:Grok zai:Z.ai; do
+for pair in claude:Claude codex:Codex kimi:Kimi grok:Grok zai:Z.ai opencodego:Go; do
   agent=${pair%%:*}; name=${pair#*:}
   wanted "$agent" || continue
   echo "$rows" | jq -e --arg a "$agent" 'map(.agent) | index($a) != null' >/dev/null && continue
